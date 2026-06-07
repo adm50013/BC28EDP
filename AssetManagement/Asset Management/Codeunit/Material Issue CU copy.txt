@@ -1,0 +1,556 @@
+codeunit 33066112 "Material Issue CU"
+{
+
+    // =========================
+    // 🔹 MAIN ENTRY
+    // =========================
+
+    procedure PostIssue(var IssueHeader: Record "Material Issue Header")
+    var
+        IssueLine: Record "Material Issue Line";
+    begin
+        ValidateIssueHeader(IssueHeader);
+
+        IssueLine.SetRange("Document No.", IssueHeader."No.");
+        if not IssueLine.FindSet() then
+            Error('No lines to post.');
+        // 🔥 STEP 1: Clear journal ONCE
+        ClearFAJournal(IssueHeader."No.");
+        //Step 2
+        repeat
+            ProcessLine(IssueHeader, IssueLine);
+        until IssueLine.Next() = 0;
+        //step 3
+        // 🔥 STEP 3: Post FA Journal ONCE
+        PostFAJournal(IssueHeader."No.");
+
+        IssueHeader.Status := IssueHeader.Status::Posted;
+        IssueHeader.Modify();
+
+        Message('Material Issue %1 posted successfully.', IssueHeader."No.");
+    end;
+
+    // =========================
+    // 🔹 VALIDATION
+    // =========================
+    local procedure ValidateIssueHeader(IssueHeader: Record "Material Issue Header")
+    begin
+        if IssueHeader.Status = IssueHeader.Status::Posted then
+            Error('Document already posted.');
+
+        IssueHeader.TestField("Issue Date");
+        IssueHeader.TestField("Issued To");
+    end;
+
+    // =========================
+    // 🔹 LINE PROCESSING
+    // =========================
+
+    local procedure ProcessLine(
+        IssueHeader: Record "Material Issue Header";
+        IssueLine: Record "Material Issue Line")
+    var
+        Item: Record Item;
+    begin
+        // 🔹 Validate Item
+        if not Item.Get(IssueLine."Item No.") then
+            Error('Item %1 not found.', IssueLine."Item No.");
+
+        // 🔹 Process based on type
+        if Item."Is Asset" then
+            ProcessAssetLine(IssueHeader, IssueLine, Item)
+        else
+            ProcessConsumable(IssueHeader, IssueLine, Item);
+
+        // 🔹 Update indent tracking
+        UpdateIndentLine(IssueLine);
+    end;
+    // =========================
+    // 🔹 ASSET PROCESS
+    // =========================
+
+
+    local procedure ProcessAssetLine(
+        IssueHeader: Record "Material Issue Header";
+        IssueLine: Record "Material Issue Line";
+        Item: Record Item)
+    var
+        FANo: Code[20];
+        i: Integer;
+    begin
+        // 🔹 Loop through quantity
+        for i := 1 to IssueLine.Quantity do begin
+
+
+
+            // 🔹 Step 1: Create Fixed Asset
+            FANo := CreateFixedAsset(Item, IssueHeader);
+
+            // 🔹 Step 2: Create Depreciation Book
+            CreateFADepreciationBook(
+                FANo,
+                Item."Default Depreciation Book",
+                IssueHeader."Issue Date"
+            );
+
+            // 🔹 Step 3: Create FA Journal Line (NO POST HERE)
+            CreateFAJournalLine(
+                FANo,
+                Item."Default Depreciation Book",
+                Item."Unit Cost",
+                Item."FA Posting Group",
+                IssueHeader."Issue Date",
+                IssueHeader."No."
+            );
+
+            // 🔹 Step 4: Assign Asset
+            CreateAssetAssignmentFromIssue(
+                FANo,
+                IssueHeader."Issued To",
+                IssueHeader."Department Code",
+                IssueLine
+            );
+            // 🔹 Step 1: Reduce inventory
+            PostItemConsumption(IssueHeader, Item, 1);
+
+        end;
+    end;
+    // =========================
+    // 🔹 CONSUMABLE PROCESS
+    // =========================
+    local procedure ProcessConsumable(
+        IssueHeader: Record "Material Issue Header";
+        IssueLine: Record "Material Issue Line";
+        Item: Record Item)
+    begin
+        PostItemConsumption(IssueHeader, Item, IssueLine.Quantity);
+        // 🔹 Tracking
+        InsertConsumableLedger(IssueHeader, IssueLine, Item);
+    end;
+
+    local procedure ClearFAJournal(DocNo: Code[20])
+    var
+        FAJnlLine: Record "FA Journal Line";
+        MaterialSetup: Record "Material Setup";
+    begin
+        MaterialSetup.Get();
+
+        FAJnlLine.Reset();
+        FAJnlLine.SetRange("Journal Template Name", MaterialSetup."FA Journal Template");
+        FAJnlLine.SetRange("Journal Batch Name", MaterialSetup."FA Journal Batch");
+        FAJnlLine.SetRange("Document No.", DocNo);
+
+        if not FAJnlLine.IsEmpty() then
+            FAJnlLine.DeleteAll();
+    end;
+
+    local procedure CreateFAJournalLine(FANo: Code[20]; DepBookCode: Code[20]; Amount: Decimal; FaPostingGroup: Code[20]; PostingDate: Date; DocNo: Code[20])
+    var
+        FAJnlLine: Record "FA Journal Line";
+
+        MaterialSetup: Record "Material Setup";
+    begin
+        if not MaterialSetup.Get() then
+            Error('Material Setup not defined.');
+
+        FAJnlLine.Init();
+        FAJnlLine.Validate("Journal Template Name", MaterialSetup."FA Journal Template");
+        FAJnlLine.Validate("Journal Batch Name", MaterialSetup."FA Journal Batch");
+
+        FAJnlLine."Line No." := GetNextFALineNo(
+            MaterialSetup."FA Journal Template",
+            MaterialSetup."FA Journal Batch");
+
+        FAJnlLine.Validate("FA No.", FANo);
+        FAJnlLine.Validate("Depreciation Book Code", DepBookCode);
+        FAJnlLine.Validate("FA Posting Group", FaPostingGroup);
+        FAJnlLine.Validate("FA Posting Date", PostingDate);
+        FAJnlLine.Validate("Posting Date", PostingDate);
+        FAJnlLine.Validate("Document No.", DocNo);
+        FAJnlLine.Validate("FA Posting Type", FAJnlLine."FA Posting Type"::"Acquisition Cost");
+        FAJnlLine.Validate(Amount, Amount);
+        FAJnlLine.Insert(true);
+    end;
+
+    local procedure PostFAJournal(DocNo: Code[20])
+    var
+        FAJnlLine: Record "FA Journal Line";
+        MaterialSetup: Record "Material Setup";
+    begin
+        MaterialSetup.Get();
+
+        FAJnlLine.Reset();
+        FAJnlLine.SetRange("Journal Template Name", MaterialSetup."FA Journal Template");
+        FAJnlLine.SetRange("Journal Batch Name", MaterialSetup."FA Journal Batch");
+        FAJnlLine.SetRange("Document No.", DocNo);
+        // 🔥 THIS LINE IS CRITICAL
+        FAJnlLine.FindFirst();
+        if FAJnlLine.IsEmpty() then
+            Error('No FA journal lines to post.');
+
+        CODEUNIT.Run(CODEUNIT::"FA. Jnl.-Post", FAJnlLine);
+    end;
+    // =========================
+    // 🔹 INVENTORY POSTING
+    // =========================
+    local procedure PostItemConsumption(
+        IssueHeader: Record "Material Issue Header";
+        Item: Record Item;
+        Qty: Decimal)
+    var
+        ItemJnlLine: Record "Item Journal Line";
+        MaterialSetup: Record "Material Setup";
+        ItemJnlPost: Codeunit "Item Jnl.-Post";
+        ItemJnlPostMgt: Codeunit "Item Journal Post Mgt";
+    begin
+        MaterialSetup.Get();
+        MaterialSetup.TestField("Journal Template Name");
+        MaterialSetup.TestField("Journal Batch Name");
+        ItemJnlLine.Init();
+        ItemJnlLine.Validate("Journal Template Name", MaterialSetup."Journal Template Name");
+        ItemJnlLine.Validate("Journal Batch Name", MaterialSetup."Journal Batch Name");
+
+        ItemJnlLine.Validate("Posting Date", IssueHeader."Issue Date");
+        ItemJnlLine.Validate("Document No.", IssueHeader."No.");
+        ItemJnlLine.Validate("Item No.", Item."No.");
+        ItemJnlLine.Validate(Quantity, -Qty);
+        ItemJnlLine.Validate("Location Code", IssueHeader."Location Code");
+
+        ItemJnlLine.Insert(true);
+        ItemJnlPostMgt.SetHideConfirm(true);
+
+        Codeunit.Run(Codeunit::"Item Jnl.-Post", ItemJnlLine);
+
+        ItemJnlPostMgt.SetHideConfirm(false);
+
+
+    end;
+
+    local procedure InsertConsumableLedger(
+        IssueHeader: Record "Material Issue Header";
+        IssueLine: Record "Material Issue Line";
+        Item: Record Item)
+    var
+        Ledger: Record "Consumable Issue Ledger";
+    begin
+        Ledger.Init();
+
+        Ledger."Item No." := Item."No.";
+        Ledger.Description := Item.Description;
+        Ledger.Quantity := IssueLine.Quantity;
+
+        Ledger."Issued To" := IssueHeader."Issued To";
+        Ledger.Department := IssueHeader."Department Code";
+
+        Ledger."Posting Date" := IssueHeader."Issue Date";
+        Ledger."Document No." := IssueHeader."No.";
+
+        Ledger.Insert();
+    end;
+    // =========================
+    // 🔹 FIXED ASSET
+    // =========================
+
+    local procedure CreateFixedAsset(Item: Record Item; IssueHeader: Record "Material Issue Header"): Code[20]
+    var
+        FA: Record "Fixed Asset";
+        FASetup: Record "FA Setup";
+        NoSeriesMgt: Codeunit "No. Series";
+    begin
+        if not FASetup.Get() then
+            Error('Fixed Asset Setup is not defined.');
+
+        FASetup.TestField("Fixed Asset Nos.");
+
+        FA.Init();
+        FA."No." := NoSeriesMgt.GetNextNo(FASetup."Fixed Asset Nos.", Today(), true);
+
+        // 🔹 Basic
+        FA.Description := Item.Description;
+
+        // 🔥 IMPORTANT ADDITIONS
+        FA.Validate("FA Class Code", Item."FA Class Code");
+        FA.Validate("FA Subclass Code", Item."FA Subclass Code");
+        FA.Validate("Location Code", IssueHeader."Location Code");
+        // 🔥 FORCE ASSIGNMENT
+        if Item."FA Posting Group" = '' then
+            Error('Item %1 does not have FA Posting Group.', Item."No.");
+        FA."FA Posting Group" := Item."FA Posting Group";
+        FA.Validate("FA Posting Group");
+        FA.Insert(true);
+
+        exit(FA."No.");
+    end;
+
+    local procedure CreateFADepreciationBook(
+    FANo: Code[20];
+    DepBookCode: Code[20];
+    PostingDate: Date)
+    var
+        FADepBook: Record "FA Depreciation Book";
+    begin
+        FADepBook.Init();
+
+        FADepBook.Validate("FA No.", FANo);
+        FADepBook.Validate("Depreciation Book Code", DepBookCode);
+
+        // 🔥 STEP 1
+        FADepBook.Validate("Acquisition Date", PostingDate);
+
+        // 🔥 STEP 2 (VERY IMPORTANT)
+        FADepBook.Validate("Depreciation Starting Date", PostingDate);
+
+        // 🔥 STEP 3
+        FADepBook.Validate("Depreciation Method",
+            FADepBook."Depreciation Method"::"Straight-Line");
+
+        // 🔥 STEP 4 (NOW SAFE)
+        FADepBook.Validate("No. of Depreciation Years", 5);
+
+        FADepBook.Insert(true);
+    end;
+
+
+
+    local procedure GetNextFALineNo(Template: Code[20]; Batch: Code[20]): Integer
+    var
+        FAJnlLine: Record "FA Journal Line";
+    begin
+        FAJnlLine.SetRange("Journal Template Name", Template);
+        FAJnlLine.SetRange("Journal Batch Name", Batch);
+
+        if FAJnlLine.FindLast() then
+            exit(FAJnlLine."Line No." + 10000)
+        else
+            exit(10000);
+    end;
+
+    // =========================
+    // 🔹 ASSIGNMENT
+    // =========================
+    local procedure CreateAssetAssignmentFromIssue(
+        FANo: Code[20];
+        EmployeeNo: Code[20];
+        Department: Code[20];
+        IssueLine: Record "Material Issue Line")
+    var
+        Assign: Record "Asset Assignment";
+    begin
+        Assign.SetRange("FA No.", FANo);
+        Assign.SetRange(Status, Assign.Status::Assigned);
+
+        if Assign.FindFirst() then
+            Error('Asset %1 already assigned.', FANo);
+
+        Assign.Init();
+        Assign."Entry No." := GetNextEntryNo();
+        Assign."FA No." := FANo;
+        Assign."Item No" := IssueLine."Item No.";
+        Assign.Validate("Indent No.", IssueLine."Indent No.");
+        Assign."Employee No." := EmployeeNo;
+        Assign.Department := Department;
+        Assign."Assigned Date" := Today();
+        Assign.Status := Assign.Status::Assigned;
+
+        Assign.Insert();
+    end;
+
+    local procedure HandleAssignmentTransfer(FANo: Code[20]; NewEmployee: Code[20])
+    var
+        Assign: Record "Asset Assignment";
+        OldAssign: Record "Asset Assignment";
+    begin
+        // 🔥 Get current active assignment
+        Assign.SetRange("FA No.", FANo);
+        Assign.SetRange(Status, Assign.Status::Assigned);
+
+        if not Assign.FindFirst() then
+            Error('No active assignment found.');
+
+        // 🔥 1. Copy current record → OLD history
+        OldAssign := Assign;
+
+        OldAssign."Entry No." := GetNextEntryNo();
+        OldAssign.Status := OldAssign.Status::Transferred;
+        OldAssign."Returned Date" := Today();
+
+        OldAssign.Insert();
+
+        // 🔥 2. Update SAME record → new employee
+        Assign."Employee No." := NewEmployee;
+        Assign."Assigned Date" := Today();
+        Assign.Status := Assign.Status::Assigned;
+
+        Assign.Modify();
+    end;
+
+    // =========================
+    // 🔹 MOVEMENT (CENTRAL)
+    // =========================
+    procedure InsertMovement(
+       Deploy: Record "Asset Deployment";
+       ToBuilding: Code[20];
+       ToFloor: Enum "Floor No.";
+       ToRoom: Code[20];
+       ToEmployee: Code[20];
+       MovementType: Option)
+    var
+        Movement: Record "Asset Movement Ledger";
+    begin
+        Movement.Init();
+
+        Movement."FA No." := Deploy."FA No.";
+        Movement."Item No." := Deploy."Item No.";
+        Movement.Description := Deploy.Description;
+
+        Movement."From Building" := Deploy."Building";
+        Movement."From Floor" := Deploy."Floor";
+        Movement."From Room" := Deploy."Room";
+        Movement."From Employee" := Deploy."Assigned To";
+
+        Movement."To Building" := ToBuilding;
+        Movement."To Floor" := ToFloor;
+        Movement."To Room" := ToRoom;
+        Movement."To Employee" := ToEmployee;
+
+        Movement."Movement Type" := MovementType;
+        Movement."Posting Date" := CurrentDateTime;
+
+        Movement.Insert();
+    end;
+
+    // =========================
+    // 🔹 TRANSFER
+    // =========================
+    procedure TransferAssetFromRequest(Request: Record "Asset Transfer Request")
+    var
+        Deploy: Record "Asset Deployment";
+        Movement: Record "Asset Movement Ledger";
+    begin
+        Deploy := GetActiveDeployment(Request."FA No.");
+
+        InsertMovement(Deploy, Request."To Building", Request."To Floor", Request."To Room", Request."To Employee", Movement."Movement Type"::Transfer);
+
+        HandleAssignmentTransfer(Deploy."FA No.", Request."To Employee");
+
+        UpdateDeploymentAfterTransfer(Deploy, Request);
+    end;
+
+    // =========================
+    // 🔹 RETURN
+    // =========================
+    procedure ReturnAsset(var Deploy: Record "Asset Deployment")
+    var
+        Movement: Record "Asset Movement Ledger";
+    begin
+        ValidateReturn(Deploy);
+
+        InsertMovement(
+            Deploy,
+            'STORE',
+            Deploy."Floor",
+            '',
+            '',
+            Movement."Movement Type"::Return
+        );
+        UpdateDeploymentAfterReturn(Deploy);
+    end;
+
+    // =========================
+    // 🔹 DEPLOYMENT HELPERS
+    // =========================
+    local procedure GetActiveDeployment(FANo: Code[20]): Record "Asset Deployment"
+    var
+        Deploy: Record "Asset Deployment";
+    begin
+        Deploy.SetRange("FA No.", FANo);
+        Deploy.SetRange(Status, Deploy.Status::Active);
+
+        if not Deploy.FindFirst() then
+            Error('No active deployment found.');
+
+        exit(Deploy);
+    end;
+
+    local procedure UpdateDeploymentAfterTransfer(
+        var Deploy: Record "Asset Deployment";
+        Request: Record "Asset Transfer Request")
+    begin
+        Deploy."Assigned To" := Request."To Employee";
+        Deploy."Building" := Request."To Building";
+        Deploy."Floor" := Request."To Floor";
+        Deploy."Room" := Request."To Room";
+        Deploy.Modify();
+    end;
+
+    local procedure UpdateDeploymentAfterReturn(var Deploy: Record "Asset Deployment")
+    begin
+        Deploy.Status := Deploy.Status::Removed;
+        Deploy."Deployment Status" := Deploy."Deployment Status"::Pending;
+        Deploy."Assigned To" := '';
+        Deploy."Building" := 'STORE';
+        Deploy."Room" := '';
+        Deploy.Modify();
+    end;
+
+    local procedure ValidateReturn(Deploy: Record "Asset Deployment")
+    begin
+        if Deploy.Status <> Deploy.Status::Active then
+            Error('Only active assets can be returned.');
+    end;
+
+    local procedure UpdateIndentLine(IssueLine: Record "Material Issue Line")
+    var
+        IndentLine: Record "Material Indent Line";
+        PendingQty: Decimal;
+    begin
+        // 🔥 If no indent → skip
+        if IssueLine."Indent No." = '' then
+            exit;
+
+        // 🔹 Get related indent line
+        if not IndentLine.Get(IssueLine."Indent No.", IssueLine."Indent Line No.") then
+            Error('Indent Line not found.');
+
+        // 🔹 Prevent over-issue
+        if IndentLine."Issued Quantity" + IssueLine.Quantity > IndentLine.Quantity then
+            Error(
+                'Cannot issue more than requested. Requested: %1, Already Issued: %2, Trying to Issue: %3',
+                IndentLine.Quantity,
+                IndentLine."Issued Quantity",
+                IssueLine.Quantity);
+
+        // 🔹 Update issued quantity
+        IndentLine."Issued Quantity" += IssueLine.Quantity;
+
+        // 🔹 Calculate pending
+        PendingQty := IndentLine.Quantity - IndentLine."Issued Quantity";
+
+        // 🔹 Update status
+        if PendingQty <= 0 then begin
+            IndentLine."Issue Status" := IndentLine."Issue Status"::Completed;
+            IndentLine."Shortage Quantity" := 0;
+        end else begin
+            IndentLine."Issue Status" := IndentLine."Issue Status"::Partial;
+        end;
+
+        // 🔹 Save changes
+        IndentLine.Modify();
+    end;
+
+    // =========================
+    // 🔹 UTIL
+    // =========================
+    local procedure GetNextEntryNo(): Integer
+    var
+        Assign: Record "Asset Assignment";
+    begin
+        if Assign.FindLast() then
+            exit(Assign."Entry No." + 1)
+        else
+            exit(1);
+    end;
+}
+
+
+

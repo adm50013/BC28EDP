@@ -1,0 +1,583 @@
+codeunit 33066359 "Payroll Management CU"
+{
+    procedure ProcessPayroll(var PayrollHeader: Record "Payroll Header")
+    var
+        PayrollLine: Record "Payroll Line";
+    begin
+        // 🔴 Block posted
+        if PayrollHeader.Status = PayrollHeader.Status::Posted then
+            Error('Payroll already posted. Cannot reprocess.');
+
+        // 🔴 Confirm reprocess
+        if PayrollHeader.Status = PayrollHeader.Status::Processed then
+            if not Confirm('Reprocess will overwrite previous values. Continue?') then
+                exit;
+
+        // 🔴 Set Processing status (important)
+        PayrollHeader.Status := PayrollHeader.Status::Processing;
+        PayrollHeader.Modify();
+
+        // 🔹 Get lines
+        PayrollLine.Reset();
+        PayrollLine.SetRange("Payroll No.", PayrollHeader."Payroll No.");
+
+        if not PayrollLine.FindSet() then
+            Error('No employees found in payroll.');
+
+        // 🔹 Process all employees
+        repeat
+            ProcessEmployee(PayrollHeader, PayrollLine);
+        until PayrollLine.Next() = 0;
+
+        // 🔹 Mark as processed
+        PayrollHeader.Status := PayrollHeader.Status::Processed;
+        PayrollHeader.Modify();
+    end;
+
+    local procedure ProcessEmployee(PayrollHeader: Record "Payroll Header"; var PayrollLine: Record "Payroll Line")
+    var
+        Employee: Record Employee;
+        SalaryHeader: Record "Salary Structure Header";
+        SalaryLine: Record "Salary Structure Line";
+        PayrollDetail: Record "Payroll Line Detail";
+        PayStruct: Record "Employee Pay Structure";
+        PayLine: Record "Employee Pay Structure Line";
+
+        ProcessedComp: Dictionary of [Code[20], Boolean];
+
+        BasicAmount: Decimal;
+        Amount: Decimal;
+        Percentage: Decimal;
+        Gross: Decimal;
+        Deduction: Decimal;
+    begin
+        // 🔹 Initialize
+        Gross := 0;
+        Deduction := 0;
+        //  ProcessedComp.Clear();
+
+        // 🔹 Get Employee
+        if not Employee.Get(PayrollLine."Employee No.") then
+            exit;
+
+        // 🔹 Get Pay Structure
+        if not GetLatestPayStructure(PayrollLine."Employee No.", PayrollHeader."Posting Date", PayStruct) then
+            Error('No Pay Structure found for Employee %1', PayrollLine."Employee No.");
+
+        // 🔹 Get Salary Structure
+        if not SalaryHeader.Get(PayStruct."Structure Code") then
+            Error('Salary Structure not defined');
+
+        // 🔹 Get Basic
+        BasicAmount := GetEmployeeBasicFromStruct(PayrollLine."Employee No.", PayrollHeader."Posting Date");
+
+        if BasicAmount = 0 then
+            Error('Basic salary not defined for employee %1', PayrollLine."Employee No.");
+
+        // 🔹 Delete existing details
+        PayrollDetail.Reset();
+        PayrollDetail.SetRange("Payroll No.", PayrollLine."Payroll No.");
+        PayrollDetail.SetRange("Employee No.", PayrollLine."Employee No.");
+        PayrollDetail.DeleteAll();
+
+        // =========================================================
+        // 🔥 STEP 1: PROCESS EMPLOYEE COMPONENTS (OVERRIDE)
+        // =========================================================
+
+        PayLine.Reset();
+        PayLine.SetRange("Employee No.", PayStruct."Employee No.");
+        PayLine.SetRange("Effective Date", PayStruct."Effective Date");
+
+        if PayLine.FindSet() then
+            repeat
+                PayLine.CalcFields("Calculation Type", "Default Value");
+
+                case PayLine."Calculation Type" of
+
+                    PayLine."Calculation Type"::Fixed:
+                        begin
+                            Amount := PayLine.Amount;
+                            Percentage := 0;
+                        end;
+
+                    PayLine."Calculation Type"::Percentage:
+                        begin
+                            Percentage := PayLine."Default Value";
+                            Amount := (BasicAmount * Percentage) / 100;
+                        end;
+
+
+                end;
+
+                if Amount = 0 then
+                    continue;
+
+                InsertPayrollDetail(PayrollHeader, PayrollLine, PayLine."Component Code", Amount, Percentage);
+
+                ProcessedComp.Add(PayLine."Component Code", true);
+
+                if IsEarning(PayLine."Component Code") then
+                    Gross += Amount
+                else
+                    Deduction += Amount;
+
+            until PayLine.Next() = 0;
+        // =========================================================
+        // 🔹 FINAL UPDATE
+        // =========================================================
+
+        PayrollLine."Gross Salary" := Gross;
+        PayrollLine."Total Deduction" := Deduction;
+        PayrollLine."Net Salary" := Gross - Deduction;
+
+        PayrollLine.Modify();
+    end;
+
+    local procedure GetEmployeeBasicFromStruct(EmployeeNo: Code[20]; AsOnDate: Date): Decimal
+    var
+        PayStruct: Record "Employee Pay Structure";
+        PayLine: Record "Employee Pay Structure Line";
+    begin
+        // 🔹 Step 1: Get latest pay structure
+        if not GetLatestPayStructure(EmployeeNo, AsOnDate, PayStruct) then
+            Error('No Pay Structure found for Employee %1', EmployeeNo);
+
+        // 🔹 Step 2: Find BASIC component
+        PayLine.Reset();
+        PayLine.SetRange("Employee No.", PayStruct."Employee No.");
+        PayLine.SetRange("Effective Date", PayStruct."Effective Date");
+        PayLine.SetRange("Component Code", 'BASIC'); // 🔴 You can improve this later
+
+        if PayLine.FindFirst() then
+            exit(PayLine.Amount);
+
+        Error('Basic component not defined for Employee %1', EmployeeNo);
+    end;
+
+    local procedure InsertPayrollDetail(PayrollHeader: Record "Payroll Header"; PayrollLine: Record "Payroll Line"; ComponentCode: Code[20]; Amount: Decimal; Percentage: Decimal)
+    var
+        Detail: Record "Payroll Line Detail";
+    begin
+        Detail.Init();
+        Detail."Payroll No." := PayrollHeader."Payroll No.";
+        Detail."Employee No." := PayrollLine."Employee No.";
+        Detail."Component Code" := ComponentCode;
+        Detail.Amount := Amount;
+        Detail.Percentage := Percentage;
+
+        if IsEarning(ComponentCode) then
+            Detail.Type := Detail.Type::Earning
+        else
+            Detail.Type := Detail.Type::Deduction;
+
+        Detail.Insert();
+    end;
+
+    local procedure IsEarning(ComponentCode: Code[20]): Boolean
+    var
+        Comp: Record "Salary Component";
+    begin
+        if Comp.Get(ComponentCode) then
+            exit(Comp.Type = Comp.Type::Earning);
+
+        exit(true);
+    end;
+
+    local procedure GetLatestPayStructure(EmployeeNo: Code[20]; AsOnDate: Date; var PayStruct: Record "Employee Pay Structure"): Boolean
+    var
+        TempPayStruct: Record "Employee Pay Structure";
+    begin
+        TempPayStruct.Reset();
+        TempPayStruct.SetRange("Employee No.", EmployeeNo);
+
+        // 🔥 Filter by date (VERY IMPORTANT)
+        TempPayStruct.SetFilter("Effective Date", '<=%1', AsOnDate);
+
+        // 🔥 Get latest record
+        if TempPayStruct.FindLast() then begin
+            PayStruct := TempPayStruct;
+            exit(true);
+        end;
+
+        exit(false);
+    end;
+
+    procedure InsertEmployeesToPayroll(var PayrollHeader: Record "Payroll Header")
+    var
+        Employee: Record Employee;
+        PayrollLine: Record "Payroll Line";
+    begin
+        // 🔹 Filter ACTIVE employees
+        Employee.Reset();
+        Employee.SetRange(Status, Employee.Status::Active);
+
+        if Employee.FindSet() then
+            repeat
+                // 🔴 Skip if already exists
+                PayrollLine.Reset();
+                PayrollLine.SetRange("Payroll No.", PayrollHeader."Payroll No.");
+                PayrollLine.SetRange("Employee No.", Employee."No.");
+
+                if PayrollLine.FindFirst() then
+                    continue;
+
+                // 🔹 Insert line
+                PayrollLine.Init();
+                PayrollLine."Payroll No." := PayrollHeader."Payroll No.";
+                PayrollLine."Employee No." := Employee."No.";
+
+                PayrollLine.Insert();
+
+            until Employee.Next() = 0;
+    end;
+
+    procedure RefreshEmployee(var PayStruct: Record "Employee Pay Structure")
+    var
+        SalaryLine: Record "Salary Structure Line";
+        PayLine: Record "Employee Pay Structure Line";
+    begin
+        SalaryLine.SetRange("Structure Code", PayStruct."Structure Code");
+
+        if SalaryLine.FindSet() then
+            repeat
+                SalaryLine.CalcFields("Calculation Type", Value);
+                PayLine.Reset();
+                PayLine.SetRange("Employee No.", PayStruct."Employee No.");
+                PayLine.SetRange("Effective Date", PayStruct."Effective Date");
+                PayLine.SetRange("Component Code", SalaryLine."Component Code");
+
+                if PayLine.FindFirst() then begin
+                    if not PayLine."Manual Override" then begin
+
+                        case SalaryLine."Calculation Type" of
+
+                            SalaryLine."Calculation Type"::Fixed:
+                                begin
+
+                                    PayLine.Amount := SalaryLine.Value;
+                                end;
+
+                            SalaryLine."Calculation Type"::Percentage:
+                                begin
+                                    PayLine.Amount := 0; // 🔥 IMPORTANT FIX
+                                end;
+
+                        end;
+
+                        PayLine.Modify();
+                    end;
+                end
+                else begin
+                    // 🔹 Insert new component
+                    PayLine.Init();
+                    PayLine."Employee No." := PayStruct."Employee No.";
+                    PayLine."Effective Date" := PayStruct."Effective Date";
+                    PayLine."Component Code" := SalaryLine."Component Code";
+
+                    if SalaryLine."Calculation Type" = SalaryLine."Calculation Type"::Fixed then
+                        PayLine.Amount := SalaryLine.Value
+                    else
+                        PayLine.Amount := 0; // % components
+
+                    PayLine."Manual Override" := false;
+
+                    PayLine.Insert();
+                end;
+
+            until SalaryLine.Next() = 0;
+    end;
+
+
+
+
+
+
+    //  -------POST FUNCTION /////
+
+
+    procedure PostPayroll(var PayrollHeader: Record "Payroll Header")
+    var
+        PayrollLine: Record "Payroll Line";
+        PayrollSetup: Record "HRPayroll Setup";
+        StartGLEntry: Integer;
+        StartEmpEntry: Integer;
+    begin
+        if PayrollHeader.Status <> PayrollHeader.Status::Processed then
+            Error('Payroll must be processed');
+
+        if PayrollHeader.Status = PayrollHeader.Status::Posted then
+            Error('Already posted');
+
+        PayrollSetup.Get();
+        ClearExistingJournal(PayrollHeader, PayrollSetup);
+        PayrollLine.SetRange("Payroll No.", PayrollHeader."Payroll No.");
+
+        if PayrollLine.FindSet() then
+            repeat
+                case PayrollSetup."Payroll Posting Type" of
+
+                    PayrollSetup."Payroll Posting Type"::Summary:
+                        PostSummaryInvoice(PayrollHeader, PayrollLine, PayrollSetup);
+
+                    PayrollSetup."Payroll Posting Type"::Component:
+                        PostComponentInvoice(PayrollHeader, PayrollLine, PayrollSetup);
+
+                end;
+            until PayrollLine.Next() = 0;
+
+        // 🔹 Before posting
+        GetLastEntries(StartGLEntry, StartEmpEntry);
+        PostJournalBatch(PayrollSetup);
+        // 🔹 Insert register
+        InsertPayrollRegister(PayrollHeader, PayrollSetup, StartGLEntry, StartEmpEntry);
+
+        PayrollHeader.Status := PayrollHeader.Status::Posted;
+        PayrollHeader.Modify();
+    end;
+
+    local procedure PostSummaryInvoice(
+        PayrollHeader: Record "Payroll Header";
+        PayrollLine: Record "Payroll Line";
+        PayrollSetup: Record "HRPayroll Setup")
+    var
+        GenJnlLine: Record "Gen. Journal Line";
+        LineNo: Integer;
+    begin
+        if PayrollLine."Net Salary" = 0 then
+            exit;
+
+        LineNo := GetNextLineNo(
+            PayrollSetup."Journal Template Name",
+            PayrollSetup."Journal Batch Name");
+
+        GenJnlLine.Init();
+        GenJnlLine.Validate("Journal Template Name", PayrollSetup."Journal Template Name");
+        GenJnlLine.Validate("Journal Batch Name", PayrollSetup."Journal Batch Name");
+        // GenJnlLine."Journal Template Name" := PayrollSetup."Journal Template Name";
+        // GenJnlLine."Journal Batch Name" := PayrollSetup."Journal Batch Name";
+        GenJnlLine."Line No." := LineNo;
+
+        GenJnlLine."Posting Date" := PayrollHeader."Posting Date";
+        GenJnlLine."Document No." := PayrollHeader."Payroll No.";
+
+        // G/L → Salary Payable
+        GenJnlLine."Account Type" := GenJnlLine."Account Type"::"G/L Account";
+        GenJnlLine.Validate("Account No.", PayrollSetup."Salary Payable Account");
+
+        // Employee
+        GenJnlLine."Bal. Account Type" := GenJnlLine."Bal. Account Type"::Employee;
+        GenJnlLine.Validate("Bal. Account No.", PayrollLine."Employee No.");
+
+        GenJnlLine.Description :=
+            StrSubstNo('Salary Invoice - %1', PayrollLine."Employee No.");
+
+        GenJnlLine.Validate(Amount, PayrollLine."Net Salary");
+
+        GenJnlLine.Insert();
+    end;
+
+    local procedure PostComponentInvoice(
+        PayrollHeader: Record "Payroll Header";
+        PayrollLine: Record "Payroll Line";
+        PayrollSetup: Record "HRPayroll Setup")
+    var
+        Detail: Record "Payroll Line Detail";
+        Component: Record "Salary Component";
+    begin
+        Detail.SetRange("Payroll No.", PayrollLine."Payroll No.");
+        Detail.SetRange("Employee No.", PayrollLine."Employee No.");
+
+        if Detail.FindSet() then
+            repeat
+                if not Component.Get(Detail."Component Code") then
+                    Error('Component not found');
+
+                case Detail.Type of
+
+                    // 🟢 Earning
+                    Detail.Type::Earning:
+                        CreateEmployeeLine(
+                            PayrollHeader,
+                            PayrollSetup,
+                            PayrollLine."Employee No.",
+                            Component."Expense G/L",
+                            Detail.Amount,
+                            Detail."Component Code");
+
+                    // 🔴 Deduction
+                    Detail.Type::Deduction:
+                        CreateEmployeeLine(
+                            PayrollHeader,
+                            PayrollSetup,
+                            PayrollLine."Employee No.",
+                            Component."Payable G/L",
+                            -Detail.Amount,
+                            Detail."Component Code");
+
+                end;
+
+            until Detail.Next() = 0;
+    end;
+
+    local procedure GetNetSalary(PayrollLine: Record "Payroll Line"): Decimal
+    var
+        Detail: Record "Payroll Line Detail";
+        NetAmount: Decimal;
+    begin
+        Detail.SetRange("Payroll No.", PayrollLine."Payroll No.");
+        Detail.SetRange("Employee No.", PayrollLine."Employee No.");
+
+        if Detail.FindSet() then
+            repeat
+                if Detail.Type = Detail.Type::Earning then
+                    NetAmount += Detail.Amount
+                else
+                    NetAmount -= Detail.Amount;
+            until Detail.Next() = 0;
+
+        exit(NetAmount);
+    end;
+
+    local procedure CreateEmployeeLine(
+        PayrollHeader: Record "Payroll Header";
+        PayrollSetup: Record "HRPayroll Setup";
+        EmployeeNo: Code[20];
+        BalAccountNo: Code[20];
+        Amount: Decimal;
+        ComponentCode: Code[20])
+    var
+        GenJnlLine: Record "Gen. Journal Line";
+        LineNo: Integer;
+    begin
+        if Amount = 0 then
+            exit;
+
+        LineNo := GetNextLineNo(
+            PayrollSetup."Journal Template Name",
+            PayrollSetup."Journal Batch Name");
+
+        GenJnlLine.Init();
+        // GenJnlLine."Journal Template Name" := PayrollSetup."Journal Template Name";
+        // GenJnlLine."Journal Batch Name" := PayrollSetup."Journal Batch Name";
+        GenJnlLine.Validate("Journal Template Name", PayrollSetup."Journal Template Name");
+        GenJnlLine.Validate("Journal Batch Name", PayrollSetup."Journal Batch Name");
+        GenJnlLine."Line No." := LineNo;
+
+        GenJnlLine."Posting Date" := PayrollHeader."Posting Date";
+        GenJnlLine."Document No." := PayrollHeader."Payroll No.";
+
+        // Employee main
+        GenJnlLine."Account Type" := GenJnlLine."Account Type"::Employee;
+        GenJnlLine.Validate("Account No.", EmployeeNo);
+
+        // G/L balancing
+        GenJnlLine."Bal. Account Type" := GenJnlLine."Bal. Account Type"::"G/L Account";
+        GenJnlLine.Validate("Bal. Account No.", BalAccountNo);
+
+        GenJnlLine.Description :=
+            ComponentCode + ' - ' + EmployeeNo;
+
+        GenJnlLine.Validate(Amount, Amount);
+
+        // GenJnlLine."Employee No." := EmployeeNo;
+        GenJnlLine."Source Code" := 'PAYROLL';
+
+        GenJnlLine.Insert();
+    end;
+
+    local procedure ClearExistingJournal(
+    PayrollHeader: Record "Payroll Header";
+    PayrollSetup: Record "HRPayroll Setup")
+    var
+        GenJnlLine: Record "Gen. Journal Line";
+    begin
+        GenJnlLine.Reset();
+        GenJnlLine.SetRange("Journal Template Name", PayrollSetup."Journal Template Name");
+        GenJnlLine.SetRange("Journal Batch Name", PayrollSetup."Journal Batch Name");
+        GenJnlLine.SetRange("Document No.", PayrollHeader."Payroll No.");
+
+        if GenJnlLine.FindFirst() then
+            GenJnlLine.DeleteAll();
+    end;
+
+    local procedure GetNextLineNo(Template: Code[20]; Batch: Code[20]): Integer
+    var
+        GenJnlLine: Record "Gen. Journal Line";
+    begin
+        GenJnlLine.SetRange("Journal Template Name", Template);
+        GenJnlLine.SetRange("Journal Batch Name", Batch);
+
+        if GenJnlLine.FindLast() then
+            exit(GenJnlLine."Line No." + 10000)
+        else
+            exit(10000);
+    end;
+
+    local procedure PostJournalBatch(PayrollSetup: Record "HRPayroll Setup")
+    var
+        GenJnlLine: Record "Gen. Journal Line";
+        GenJnlPostBatch: Codeunit "Gen. Jnl.-Post Batch";
+    begin
+        GenJnlLine.SetRange("Journal Template Name", PayrollSetup."Journal Template Name");
+        GenJnlLine.SetRange("Journal Batch Name", PayrollSetup."Journal Batch Name");
+        if not GenJnlLine.FindFirst() then
+            Error(
+                'No journal lines found for Template %1, Batch %2',
+                PayrollSetup."Journal Template Name",
+                PayrollSetup."Journal Batch Name");
+        GenJnlPostBatch.Run(GenJnlLine);
+    end;
+
+    local procedure InsertPayrollRegister(
+    PayrollHeader: Record "Payroll Header";
+    PayrollSetup: Record "HRPayroll Setup";
+    StartGLEntry: Integer;
+    StartEmpEntry: Integer)
+    var
+        Register: Record "Payroll Posting Register";
+        GLEntry: Record "G/L Entry";
+        EmpEntry: Record "Employee Ledger Entry";
+    begin
+        Register.Init();
+
+        Register."Payroll No." := PayrollHeader."Payroll No.";
+        Register."Posting Date" := PayrollHeader."Posting Date";
+        Register."Posted By" := UserId();
+        Register."Posting DateTime" := CurrentDateTime();
+
+        // 🔷 G/L Range
+        if GLEntry.FindLast() then begin
+            Register."G/L Entry From" := StartGLEntry + 1;
+            Register."G/L Entry To" := GLEntry."Entry No.";
+        end;
+
+        // 🔷 Employee Range
+        if EmpEntry.FindLast() then begin
+            Register."Employee Entry From" := StartEmpEntry + 1;
+            Register."Employee Entry To" := EmpEntry."Entry No.";
+        end;
+
+        Register."Journal Template Name" := PayrollSetup."Journal Template Name";
+        Register."Journal Batch Name" := PayrollSetup."Journal Batch Name";
+
+        Register.Insert();
+    end;
+
+    local procedure GetLastEntries(var LastGLEntry: Integer; var LastEmpEntry: Integer)
+    var
+        GLEntry: Record "G/L Entry";
+        EmpEntry: Record "Employee Ledger Entry";
+    begin
+        if GLEntry.FindLast() then
+            LastGLEntry := GLEntry."Entry No.";
+
+        if EmpEntry.FindLast() then
+            LastEmpEntry := EmpEntry."Entry No.";
+    end;
+}
+
+
+
+
+
+

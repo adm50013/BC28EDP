@@ -1,0 +1,40 @@
+{
+  "id": "410db3f2-b472-430c-8e37-921b01ea21a4",
+  "name": "HR & Payroll",
+  "publisher": "edupack",
+  "version": "1.0.0.0",
+  "brief": "",
+  "description": "",
+  "privacyStatement": "",
+  "EULA": "",
+  "help": "",
+  "url": "",
+  "logo": "",
+  "dependencies": [
+{
+  "id": "320edd33-1a95-458e-80d1-cc8077591c75",
+  "name": "Foundation",
+  "publisher": "Edupack",
+  "version": "1.0.0.0"
+}
+
+  ],
+  "screenshots": [],
+  "platform": "1.0.0.0",
+  "application": "27.0.0.0",
+  "idRanges": [
+    {
+     "from": 33066359,
+      "to": 33066459
+    }
+  ],
+  "resourceExposurePolicy": {
+    "allowDebugging": true,
+    "allowDownloadingSource": true,
+    "includeSourceInSymbolFile": true
+  },
+  "runtime": "16.0",
+  "features": [
+    "NoImplicitWith"
+  ]
+}

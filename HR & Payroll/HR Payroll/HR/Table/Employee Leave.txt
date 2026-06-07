@@ -1,0 +1,146 @@
+table 33066378 "Employee Leave"
+{
+    Caption = 'Employee Leave';
+    DataClassification = CustomerContent;
+
+    fields
+    {
+        // 🔹 Primary Key
+        field(1; "Entry No."; Integer)
+        {
+            AutoIncrement = true;
+        }
+
+        // 🔹 Employee Info
+        field(2; "Employee No."; Code[20])
+        {
+            TableRelation = Employee;
+
+            trigger OnValidate()
+            var
+                Emp: Record Employee;
+            begin
+                if Emp.Get("Employee No.") then begin
+                    "Employee Name" := Emp."First Name" + ' ' + Emp."Last Name";
+                    "Leave Group Code" := Emp."Leave Group Code";
+                end;
+            end;
+        }
+
+        field(3; "Employee Name"; Text[100])
+        {
+            Editable = false;
+        }
+
+        // 🔹 Leave Details
+        field(10; "Leave Type"; Code[20])
+        {
+            TableRelation = "Leave Type";
+
+            trigger OnValidate()
+            begin
+                ValidateLeaveEligibility();
+            end;
+        }
+
+        field(11; "From Date"; Date)
+        {
+            trigger OnValidate()
+            begin
+                ValidateDates();
+            end;
+        }
+
+        field(12; "To Date"; Date)
+        {
+            trigger OnValidate()
+            begin
+                ValidateDates();
+            end;
+        }
+
+        field(13; "No. of Days"; Decimal)
+        {
+            Editable = false;
+        }
+
+        field(14; "Reason"; Text[100]) { }
+
+        // 🔹 Leave Policy Link
+        field(20; "Leave Group Code"; Code[20])
+        {
+            TableRelation = "Leave Group";
+            Editable = false;
+        }
+
+        // 🔹 Status
+        field(30; Status; Enum "Leave Status")
+        {
+        }
+
+        field(31; "Approved By"; Code[50])
+        {
+            Editable = false;
+        }
+
+        field(32; "Approved Date"; Date)
+        {
+            Editable = false;
+        }
+
+        // 🔹 Audit
+        field(40; "Created Date Time"; DateTime)
+        {
+            Editable = false;
+        }
+
+        field(41; "Created By"; Code[50])
+        {
+            Editable = false;
+        }
+    }
+
+    keys
+    {
+        key(PK; "Entry No.")
+        {
+            Clustered = true;
+        }
+
+        key(EmployeeDate; "Employee No.", "From Date", "To Date") { }
+    }
+
+    // 🔹 Triggers
+    trigger OnInsert()
+    begin
+        "Created Date Time" := CurrentDateTime;
+        "Created By" := UserId;
+        Status := Status::Open;
+    end;
+
+    // 🔹 Procedures
+
+    local procedure ValidateDates()
+    begin
+        if ("From Date" <> 0D) and ("To Date" <> 0D) then begin
+            if "To Date" < "From Date" then
+                Error('To Date cannot be earlier than From Date');
+
+            "No. of Days" := ("To Date" - "From Date") + 1;
+        end;
+    end;
+
+    local procedure ValidateLeaveEligibility()
+    var
+        LeaveGroupLine: Record "Leave Group Line";
+    begin
+        if ("Leave Group Code" = '') or ("Leave Type" = '') then
+            exit;
+
+        LeaveGroupLine.SetRange("Leave Group Code", "Leave Group Code");
+        LeaveGroupLine.SetRange("Leave Type", "Leave Type");
+
+        if not LeaveGroupLine.FindFirst() then
+            Error('Leave Type %1 is not allowed for this employee', "Leave Type");
+    end;
+}
